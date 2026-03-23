@@ -1,4 +1,4 @@
-<img width="531" height="674" alt="image" src="https://github.com/user-attachments/assets/8a21f39c-5bff-4cf5-9a58-e79f5b0c0520" /># Football App
+# Football App
 
 Cross-platform football match app built with Expo + React Native (Web, Android, iOS).
 
