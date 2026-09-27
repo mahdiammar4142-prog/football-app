@@ -8,6 +8,7 @@ import {
   closeGame,
   deleteGame,
   decideJoinRequest,
+  dismissJoinRequest,
   leaveGame,
   subscribeIncomingRequests,
   subscribeJoinedGames,
@@ -164,6 +165,16 @@ export default function MyGamesScreen() {
     }
   };
 
+  const onDismissMyRequest = async (requestId: string) => {
+    if (!user) return;
+    try {
+      await dismissJoinRequest(requestId);
+      notify('success', 'Request dismissed', 'This request notification was removed.');
+    } catch (error) {
+      notify('error', 'Could not dismiss request', error instanceof Error ? error.message : 'Please try again.');
+    }
+  };
+
   const onLeaveGame = async (gameId: string) => {
     if (!user) return;
     try {
@@ -256,7 +267,13 @@ export default function MyGamesScreen() {
                         style={[styles.rejectButton, { marginLeft: 8 }]}>
                         <Text style={styles.buttonText}>Cancel</Text>
                       </Pressable>
-                    ) : null}
+                    ) : (
+                      <Pressable
+                        onPress={() => onDismissMyRequest(request.id)}
+                        style={[styles.modeChip, { marginLeft: 8 }]}>
+                        <Text style={styles.modeText}>Dismiss</Text>
+                      </Pressable>
+                    )}
                   </View>
                 ))
               )}

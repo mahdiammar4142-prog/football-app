@@ -1,12 +1,4 @@
-import {
-  createUserWithEmailAndPassword,
-  signInWithEmailAndPassword,
-  signOut,
-  updateProfile,
-} from 'firebase/auth';
-
-import { firebaseAuth } from '@/src/services/firebase';
-import { ensureProfile } from '@/src/services/profiles';
+import { apiRequest, clearTokens, getRefreshToken, setTokens } from '@/src/services/api';
 import { PositionCode } from '@/src/types/models';
 
 interface SignUpPayload {
@@ -17,44 +9,78 @@ interface SignUpPayload {
   preferredPositions?: PositionCode[];
 }
 
+type AuthUser = {
+  id: string;
+  email: string;
+  displayName: string;
+  city: string;
+  photoURL?: string | null;
+};
+
+type AuthResponse = {
+  success: true;
+  data: {
+    accessToken: string;
+    refreshToken: string;
+    user: AuthUser;
+  };
+};
+
+type RefreshResponse = {
+  success: true;
+  data: {
+    accessToken: string;
+    refreshToken: string;
+  };
+};
+
 export const signUpWithEmail = async (payload: SignUpPayload) => {
-  const credential = await createUserWithEmailAndPassword(
-    firebaseAuth,
-    payload.email,
-    payload.password
-  );
-  await updateProfile(credential.user, {
-    displayName: payload.displayName,
+  const result = await apiRequest<AuthResponse>('/auth/signup', {
+    method: 'POST',
+    body: payload,
   });
 
-  let lastError: unknown = null;
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    try {
-      await ensureProfile({
-        uid: credential.user.uid,
-        displayName: payload.displayName,
-        email: payload.email,
-        city: payload.city,
-        photoURL: credential.user.photoURL ?? undefined,
-        preferredPositions: payload.preferredPositions ?? [],
-      });
-      lastError = null;
-      break;
-    } catch (error) {
-      lastError = error;
-      await new Promise((resolve) => setTimeout(resolve, 350 * (attempt + 1)));
-    }
-  }
-
-  if (lastError) {
-    console.warn('Profile bootstrap failed after sign up:', lastError);
-  }
+  await setTokens(result.data.accessToken, result.data.refreshToken);
+  return result.data.user;
 };
 
 export const signInWithEmail = async (email: string, password: string) => {
-  await signInWithEmailAndPassword(firebaseAuth, email, password);
+  const result = await apiRequest<AuthResponse>('/auth/login', {
+    method: 'POST',
+    body: { email, password },
+  });
+
+  await setTokens(result.data.accessToken, result.data.refreshToken);
+  return result.data.user;
+};
+
+export const refreshAuthSession = async () => {
+  const refreshToken = await getRefreshToken();
+  if (!refreshToken) return null;
+
+  try {
+    const result = await apiRequest<RefreshResponse>('/auth/refresh', {
+      method: 'POST',
+      body: { refreshToken },
+    });
+    await setTokens(result.data.accessToken, result.data.refreshToken);
+    return result.data.accessToken;
+  } catch {
+    await clearTokens();
+    return null;
+  }
 };
 
 export const signOutCurrentUser = async () => {
-  await signOut(firebaseAuth);
+  const refreshToken = await getRefreshToken();
+  try {
+    if (refreshToken) {
+      await apiRequest('/auth/logout', {
+        method: 'POST',
+        body: { refreshToken },
+      });
+    }
+  } finally {
+    await clearTokens();
+  }
 };

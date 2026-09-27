@@ -45,6 +45,7 @@ export default function ProfileScreen() {
 
   const onLogout = async () => {
     await signOutCurrentUser();
+    await refreshProfile();
   };
 
   return (

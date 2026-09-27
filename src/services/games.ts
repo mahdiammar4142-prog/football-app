@@ -1,106 +1,31 @@
-import dayjs from 'dayjs';
-import {
-  addDoc,
-  collection,
-  doc,
-  getDocs,
-  onSnapshot,
-  orderBy,
-  query,
-  QueryConstraint,
-  runTransaction,
-  serverTimestamp,
-  Timestamp,
-  updateDoc,
-  where,
-  writeBatch,
-} from 'firebase/firestore';
+import { apiRequest } from '@/src/services/api';
 
-import { COLLECTIONS } from '@/src/services/collections';
-import { getFormationOptions, getFormationTemplate } from '@/src/constants/football';
-import { firestore } from '@/src/services/firebase';
-import {
-  countFilledPositions,
-  getPositionFillCount,
-  isPositionAvailable,
-  sumRequiredPositions,
-} from '@/src/services/gameLogic';
+import { sumRequiredPositions } from '@/src/services/gameLogic';
+
 import {
   Game,
   FormationCode,
   GameFormat,
-  GameParticipant,
   GameSlot,
-  GameVisibility,
   GameChatMessage,
   JoinRequest,
   MatchStatus,
   PositionCode,
 } from '@/src/types/models';
 
-const toMillis = (value: unknown): number => {
-  if (value instanceof Timestamp) return value.toMillis();
-  if (typeof value === 'number') return value;
-  return Date.now();
+const poll = (fn: () => Promise<void>, intervalMs = 8000) => {
+  let active = true;
+  const run = async () => {
+    if (!active) return;
+    await fn().catch((error) => console.error(error));
+  };
+  void run();
+  const timer = setInterval(() => void run(), intervalMs);
+  return () => {
+    active = false;
+    clearInterval(timer);
+  };
 };
-
-const mapGame = (id: string, data: Record<string, unknown>): Game => ({
-  format: data.format as GameFormat,
-  id,
-  creatorId: String(data.creatorId ?? ''),
-  creatorName: String(data.creatorName ?? ''),
-  creatorPhotoURL: (data.creatorPhotoURL as string | undefined) ?? undefined,
-  stadiumId: String(data.stadiumId ?? ''),
-  stadiumName: String(data.stadiumName ?? ''),
-  stadiumCity: String(data.stadiumCity ?? ''),
-  latitude: Number(data.latitude ?? 0),
-  longitude: Number(data.longitude ?? 0),
-  startsAt: toMillis(data.startsAt),
-  formation:
-    (data.formation as FormationCode | undefined) ??
-    getFormationOptions((data.format as GameFormat) ?? '5v5')[0].code,
-  maxPlayers: Number(data.maxPlayers ?? 0),
-  playerCount: Number(data.playerCount ?? 0),
-  status: data.status as Game['status'],
-  visibility: (data.visibility as GameVisibility | undefined) ?? 'public',
-  requiredPositions: (data.requiredPositions ?? []) as GameSlot[],
-  filledPositions: (data.filledPositions ??
-    countFilledPositions((data.participants ?? []) as GameParticipant[])) as GameSlot[],
-  participants: (data.participants ?? []) as Game['participants'],
-  participantIds: (data.participantIds ??
-    ((data.participants ?? []) as GameParticipant[]).map((item) => item.userId)) as string[],
-  createdAt: toMillis(data.createdAt),
-  updatedAt: toMillis(data.updatedAt),
-});
-
-const mapJoinRequest = (id: string, data: Record<string, unknown>): JoinRequest => ({
-  id,
-  gameId: String(data.gameId ?? ''),
-  gameCreatorId: String(data.gameCreatorId ?? ''),
-  requesterId: String(data.requesterId ?? ''),
-  requesterName: String(data.requesterName ?? ''),
-  requesterPhotoURL: (data.requesterPhotoURL as string | undefined) ?? undefined,
-  requesterCity: (data.requesterCity as string | undefined) ?? undefined,
-  gameStadiumName: String(data.gameStadiumName ?? ''),
-  gameStartsAt: toMillis(data.gameStartsAt),
-  requestedTeam: (Number(data.requestedTeam ?? 1) === 2 ? 2 : 1) as 1 | 2,
-  requestedSlotId: String(data.requestedSlotId ?? ''),
-  requestedPosition: data.requestedPosition as PositionCode,
-  status: data.status as JoinRequest['status'],
-  createdAt: toMillis(data.createdAt),
-  updatedAt: toMillis(data.updatedAt),
-});
-
-const mapGameChatMessage = (id: string, data: Record<string, unknown>): GameChatMessage => ({
-  id,
-  gameId: String(data.gameId ?? ''),
-  senderId: String(data.senderId ?? ''),
-  senderName: String(data.senderName ?? ''),
-  senderPhotoURL: (data.senderPhotoURL as string | undefined) ?? undefined,
-  text: String(data.text ?? ''),
-  createdAt: toMillis(data.createdAt),
-  updatedAt: toMillis(data.updatedAt),
-});
 
 interface CreateGamePayload {
   creatorId: string;
@@ -116,8 +41,8 @@ interface CreateGamePayload {
   startsAt: number;
   format: GameFormat;
   formation: FormationCode;
-  hostTeam: 1 | 2;
-  hostPosition: PositionCode;
+  hostTeam?: 1 | 2;
+  hostPosition?: PositionCode;
   maxPlayers: number;
   requiredPositions: GameSlot[];
 }
@@ -127,93 +52,82 @@ export const createGame = async (payload: CreateGamePayload) => {
   if (requiredCount > payload.maxPlayers) {
     throw new Error('Required positions exceed game capacity.');
   }
-  const hostCapacity = payload.requiredPositions.find((slot) => slot.position === payload.hostPosition)?.count ?? 0;
-  if (hostCapacity <= 0) {
-    throw new Error('Selected host position is not available in this formation.');
-  }
-  const hostSlot = getFormationTemplate(payload.format, payload.formation).slots.find(
-    (slot) => slot.team === payload.hostTeam && slot.position === payload.hostPosition
-  );
-  if (!hostSlot) {
-    throw new Error('Selected host team/position does not exist in this formation.');
-  }
 
-  const creatorParticipant: GameParticipant = {
-    userId: payload.creatorId,
-    displayName: payload.creatorName,
-    position: payload.hostPosition,
-    team: payload.hostTeam,
-    slotId: hostSlot.id,
-    joinedAt: Date.now(),
-    ...(payload.creatorPhotoURL ? { photoURL: payload.creatorPhotoURL } : {}),
-  };
+  const hostPosition = payload.hostPosition ?? 'CM';
+  const hostTeam = payload.hostTeam ?? 1;
 
-  const gamesRef = collection(firestore, COLLECTIONS.games);
-  const gameRef = await addDoc(gamesRef, {
-    creatorId: payload.creatorId,
-    creatorName: payload.creatorName,
-    creatorPhotoURL: payload.creatorPhotoURL ?? null,
-    stadiumId: payload.stadium.id,
-    stadiumName: payload.stadium.name,
-    stadiumCity: payload.stadium.city,
-    latitude: payload.stadium.latitude,
-    longitude: payload.stadium.longitude,
-    startsAt: payload.startsAt,
-    format: payload.format,
-    formation: payload.formation,
-    maxPlayers: payload.maxPlayers,
-    playerCount: 1,
-    status: 'open',
-    visibility: 'public',
-    requiredPositions: payload.requiredPositions,
-    filledPositions: countFilledPositions([creatorParticipant]),
-    participants: [creatorParticipant],
-    participantIds: [payload.creatorId],
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
+  const result = await apiRequest<{ success: true; data: { id: string } }>('/games', {
+    method: 'POST',
+    auth: true,
+    body: {
+      stadium: payload.stadium,
+      startsAt: payload.startsAt,
+      format: payload.format,
+      formation: payload.formation,
+      maxPlayers: payload.maxPlayers,
+      requiredPositions: payload.requiredPositions,
+      hostTeam,
+      hostPosition,
+      // optional mapped values (backend currently converts too)
+      formatDb: toFormatDb(payload.format),
+      formationDb: toFormationDb(payload.formation),
+    },
   });
-  return gameRef.id;
+
+  return result.data.id;
 };
 
 export const subscribeOpenGames = (
   onData: (games: Game[]) => void,
   filters?: { format?: GameFormat; city?: string; day?: string; status?: MatchStatus }
 ) => {
-  const constraints: QueryConstraint[] = [where('startsAt', '>=', Date.now()), orderBy('startsAt', 'asc')];
-  const gamesQuery = query(collection(firestore, COLLECTIONS.games), ...constraints);
-  return onSnapshot(
-    gamesQuery,
-    (snapshot) => {
-      const mapped = snapshot.docs.map((item) => mapGame(item.id, item.data() as Record<string, unknown>));
-      const publicGames = mapped.filter((game) => game.visibility === 'public');
+  let active = true;
 
-      const filtered = publicGames.filter((game) => {
-        if (filters?.format && game.format !== filters.format) return false;
-        if (filters?.city && game.stadiumCity !== filters.city) return false;
-        if (filters?.status && game.status !== filters.status) return false;
-        if (filters?.day && filters.day !== 'all') {
-          return dayjs(game.startsAt).format('YYYY-MM-DD') === filters.day;
-        }
-        return true;
-      });
-      onData(filtered);
-    },
-    (error) => {
+  const run = async () => {
+    try {
+      const params = new URLSearchParams();
+      if (filters?.format) params.set('format', filters.format);
+      if (filters?.city) params.set('city', filters.city);
+      if (filters?.day) params.set('day', filters.day);
+      if (filters?.status) params.set('status', filters.status);
+
+      const query = params.toString();
+      const path = query ? `/games?${query}` : '/games';
+
+      const response = await apiRequest<{ success: true; data: Game[] }>(path, { auth: true });
+      if (!active) return;
+      onData(response.data ?? []);
+    } catch (error) {
       console.error('subscribeOpenGames failed:', error);
+      if (!active) return;
       onData([]);
     }
-  );
+  };
+
+  // initial load
+  void run();
+
+  // poll every 8s
+  const timer = setInterval(() => {
+    void run();
+  }, 8000);
+
+  return () => {
+    active = false;
+    clearInterval(timer);
+  };
 };
 
 export const subscribeGameById = (gameId: string, onData: (game: Game | null) => void) => {
-  const ref = doc(firestore, COLLECTIONS.games, gameId);
-  return onSnapshot(ref, (snapshot) => {
-    if (!snapshot.exists()) {
+  return poll(async () => {
+    try {
+      const response = await apiRequest<{ success: true; data: Game }>(`/games/${gameId}`, { auth: true });
+      onData(response.data ?? null);
+    } catch (error) {
+      console.error('subscribeGameById failed:', error);
       onData(null);
-      return;
     }
-    onData(mapGame(snapshot.id, snapshot.data()));
-  });
+  }, 5000);
 };
 
 export const buildJoinRequestId = (gameId: string, requesterId: string) => `${gameId}_${requesterId}`;
@@ -232,143 +146,73 @@ export const requestToJoinGame = async (payload: {
     throw new Error('Please select a slot before sending your request.');
   }
 
-  const gameRef = doc(firestore, COLLECTIONS.games, payload.gameId);
-  const requestRef = doc(
-    firestore,
-    COLLECTIONS.joinRequests,
-    buildJoinRequestId(payload.gameId, payload.requesterId)
-  );
-
-  await runTransaction(firestore, async (transaction) => {
-    const gameSnap = await transaction.get(gameRef);
-    if (!gameSnap.exists()) throw new Error('Game not found');
-    const game = gameSnap.data();
-
-    const status = String(game.status ?? '');
-    if (status !== 'open') throw new Error('Game is not accepting requests.');
-    if (String(game.creatorId ?? '') === payload.requesterId) {
-      throw new Error('You already host this game.');
-    }
-
-    const playerCount = Number(game.playerCount ?? 0);
-    const maxPlayers = Number(game.maxPlayers ?? 0);
-    if (playerCount >= maxPlayers) throw new Error('Game is already full.');
-
-    const participantIds = Array.isArray(game.participantIds)
-      ? (game.participantIds as string[])
-      : [];
-    if (participantIds.includes(payload.requesterId)) {
-      throw new Error('You are already part of this game.');
-    }
-
-    const requiredPositions = (game.requiredPositions ?? []) as GameSlot[];
-    const filledPositions = (game.filledPositions ?? []) as GameSlot[];
-    if (!isPositionAvailable(requiredPositions, filledPositions, payload.requestedPosition)) {
-      throw new Error('Requested position is no longer available.');
-    }
-    const participants = Array.isArray(game.participants) ? (game.participants as GameParticipant[]) : [];
-    const slotTaken = participants.some((participant) => participant.slotId === payload.requestedSlotId);
-    if (slotTaken) {
-      throw new Error('This slot is already taken. Pick another one.');
-    }
-
-    const existingRequestSnap = await transaction.get(requestRef);
-    if (existingRequestSnap.exists()) {
-      const existingStatus = String(existingRequestSnap.data().status ?? '');
-      if (existingStatus === 'pending') {
-        throw new Error('You already have a pending request for this game.');
-      }
-      if (existingStatus === 'approved') {
-        throw new Error('You already have an approved request for this game.');
-      }
-    }
-
-    transaction.set(requestRef, {
-      gameId: payload.gameId,
-      gameCreatorId: game.creatorId,
-      gameStadiumName: game.stadiumName,
-      gameStartsAt: game.startsAt,
-      requesterId: payload.requesterId,
-      requesterName: payload.requesterName,
-      requesterPhotoURL: payload.requesterPhotoURL ?? null,
-      requesterCity: payload.requesterCity ?? null,
+  await apiRequest(`/games/${payload.gameId}/join-requests`, {
+    method: 'POST',
+    auth: true,
+    body: {
       requestedTeam: payload.requestedTeam,
       requestedSlotId: payload.requestedSlotId,
       requestedPosition: payload.requestedPosition,
-      status: 'pending',
-      createdAt: existingRequestSnap.exists()
-        ? existingRequestSnap.data().createdAt
-        : serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+    },
   });
 };
 
 export const subscribeIncomingRequests = (
-  creatorId: string,
+  _creatorId: string,
   onData: (requests: JoinRequest[]) => void
 ) => {
-  const requestsQuery = query(collection(firestore, COLLECTIONS.joinRequests), where('gameCreatorId', '==', creatorId));
-  return onSnapshot(
-    requestsQuery,
-    (snapshot) => {
-      const mapped = snapshot.docs.map((item) =>
-        mapJoinRequest(item.id, item.data() as Record<string, unknown>)
+  return poll(async () => {
+    try {
+      const response = await apiRequest<{ success: true; data: JoinRequest[] }>(
+        '/games/join-requests/incoming',
+        { auth: true }
       );
-      const sorted = [...mapped].sort((left, right) => right.createdAt - left.createdAt);
-      onData(sorted);
-    },
-    (error) => {
+      onData(response.data ?? []);
+    } catch (error) {
       console.error('subscribeIncomingRequests failed:', error);
       onData([]);
     }
-  );
+  }, 5000);
 };
 
-export const subscribeMyGames = (creatorId: string, onData: (games: Game[]) => void) => {
-  const gamesQuery = query(collection(firestore, COLLECTIONS.games), where('creatorId', '==', creatorId));
-  return onSnapshot(
-    gamesQuery,
-    (snapshot) => {
-      const mapped = snapshot.docs.map((item) => mapGame(item.id, item.data() as Record<string, unknown>));
-      const sorted = [...mapped].sort((left, right) => right.createdAt - left.createdAt);
-      onData(sorted);
-    },
-    (error) => {
+export const subscribeMyGames = (_creatorId: string, onData: (games: Game[]) => void) => {
+  return poll(async () => {
+    try {
+      const response = await apiRequest<{ success: true; data: Game[] }>('/games/mine', { auth: true });
+      onData(response.data ?? []);
+    } catch (error) {
       console.error('subscribeMyGames failed:', error);
       onData([]);
     }
-  );
+  }, 5000);
 };
 
-export const subscribeJoinedGames = (uid: string, onData: (games: Game[]) => void) => {
-  const gamesQuery = query(
-    collection(firestore, COLLECTIONS.games),
-    where('participantIds', 'array-contains', uid),
-    orderBy('startsAt', 'asc')
-  );
-  return onSnapshot(gamesQuery, (snapshot) => {
-    onData(snapshot.docs.map((item) => mapGame(item.id, item.data() as Record<string, unknown>)));
-  });
+export const subscribeJoinedGames = (_uid: string, onData: (games: Game[]) => void) => {
+  return poll(async () => {
+    try {
+      const response = await apiRequest<{ success: true; data: Game[] }>('/games/joined', { auth: true });
+      onData(response.data ?? []);
+    } catch (error) {
+      console.error('subscribeJoinedGames failed:', error);
+      onData([]);
+    }
+  }, 5000);
 };
 
-export const subscribeMyJoinRequests = (uid: string, onData: (requests: JoinRequest[]) => void) => {
-  const requestsQuery = query(
-    collection(firestore, COLLECTIONS.joinRequests),
-    where('requesterId', '==', uid)
-  );
-  return onSnapshot(
-    requestsQuery,
-    (snapshot) => {
-      const mapped = snapshot.docs.map((item) => mapJoinRequest(item.id, item.data() as Record<string, unknown>));
-      const sorted = [...mapped].sort((left, right) => right.updatedAt - left.updatedAt);
+export const subscribeMyJoinRequests = (_uid: string, onData: (requests: JoinRequest[]) => void) => {
+  return poll(async () => {
+    try {
+      const response = await apiRequest<{ success: true; data: JoinRequest[] }>(
+        '/games/join-requests/mine',
+        { auth: true }
+      );
+      const sorted = [...(response.data ?? [])].sort((a, b) => b.updatedAt - a.updatedAt);
       onData(sorted);
-    },
-    (error) => {
+    } catch (error) {
       console.error('subscribeMyJoinRequests failed:', error);
       onData([]);
     }
-  );
+  }, 5000);
 };
 
 export const decideJoinRequest = async (payload: {
@@ -376,181 +220,45 @@ export const decideJoinRequest = async (payload: {
   decision: 'approved' | 'rejected';
   reviewerId: string;
 }) => {
-  const requestRef = doc(firestore, COLLECTIONS.joinRequests, payload.requestId);
-  await runTransaction(firestore, async (transaction) => {
-    const requestSnap = await transaction.get(requestRef);
-    if (!requestSnap.exists()) throw new Error('Request not found');
-
-    const request = requestSnap.data();
-    if (request.status !== 'pending') throw new Error('Request already handled');
-    if (request.gameCreatorId !== payload.reviewerId) throw new Error('Forbidden');
-
-    const gameRef = doc(firestore, COLLECTIONS.games, String(request.gameId));
-    const gameSnap = await transaction.get(gameRef);
-    if (!gameSnap.exists()) throw new Error('Game not found');
-
-    const game = gameSnap.data();
-    const playerCount = Number(game.playerCount ?? 0);
-    const maxPlayers = Number(game.maxPlayers ?? 0);
-    const participants = Array.isArray(game.participants)
-      ? ([...game.participants] as GameParticipant[])
-      : [];
-    const participantIds = Array.isArray(game.participantIds)
-      ? ([...game.participantIds] as string[])
-      : participants.map((item) => item.userId);
-    const requiredPositions = (game.requiredPositions ?? []) as GameSlot[];
-    const currentFilledPositions = (game.filledPositions ?? countFilledPositions(participants)) as GameSlot[];
-
-    if (payload.decision === 'approved') {
-      if (playerCount >= maxPlayers) throw new Error('Game already full');
-      if (participantIds.includes(request.requesterId)) {
-        throw new Error('Requester is already in this game.');
-      }
-      if (!isPositionAvailable(requiredPositions, currentFilledPositions, request.requestedPosition)) {
-        throw new Error('Requested position is already full.');
-      }
-      const requestedSlotId = String(request.requestedSlotId ?? '');
-      if (!requestedSlotId.trim()) {
-        throw new Error('Requested slot is invalid.');
-      }
-      const slotTaken = participants.some((participant) => participant.slotId === requestedSlotId);
-      if (slotTaken) {
-        throw new Error('Requested slot is already taken.');
-      }
-
-      participants.push({
-        userId: request.requesterId,
-        displayName: request.requesterName,
-        photoURL: request.requesterPhotoURL ?? null,
-        position: request.requestedPosition,
-        team: (Number(request.requestedTeam ?? 1) === 2 ? 2 : 1) as 1 | 2,
-        slotId: requestedSlotId,
-        joinedAt: Date.now(),
-      });
-      participantIds.push(String(request.requesterId));
-
-      const nextFilledPositions = currentFilledPositions.map((slot) =>
-        slot.position === request.requestedPosition ? { ...slot, count: slot.count + 1 } : slot
-      );
-      if (!nextFilledPositions.some((slot) => slot.position === request.requestedPosition)) {
-        nextFilledPositions.push({
-          position: request.requestedPosition as PositionCode,
-          count: getPositionFillCount(currentFilledPositions, request.requestedPosition as PositionCode) + 1,
-        });
-      }
-
-      const nextCount = playerCount + 1;
-      transaction.update(gameRef, {
-        participants,
-        participantIds,
-        filledPositions: nextFilledPositions,
-        playerCount: nextCount,
-        status: nextCount >= maxPlayers ? 'full' : 'open',
-        updatedAt: serverTimestamp(),
-      });
-    }
-
-    transaction.update(requestRef, {
-      status: payload.decision,
-      updatedAt: serverTimestamp(),
-    });
+  await apiRequest(`/games/join-requests/${payload.requestId}/decision`, {
+    method: 'PATCH',
+    auth: true,
+    body: { decision: payload.decision },
   });
 };
 
 export const closeGame = async (gameId: string) => {
-  const gameRef = doc(firestore, COLLECTIONS.games, gameId);
-  await updateDoc(gameRef, {
-    status: 'closed',
-    updatedAt: serverTimestamp(),
+  await apiRequest(`/games/${gameId}/close`, {
+    method: 'PATCH',
+    auth: true,
   });
 };
 
 export const deleteGame = async (payload: { gameId: string; requesterId: string }) => {
-  const gameRef = doc(firestore, COLLECTIONS.games, payload.gameId);
-  const gameQuery = query(collection(firestore, COLLECTIONS.joinRequests), where('gameId', '==', payload.gameId));
-
-  await runTransaction(firestore, async (transaction) => {
-    const gameSnap = await transaction.get(gameRef);
-    if (!gameSnap.exists()) throw new Error('Game not found.');
-    const game = gameSnap.data();
-    if (String(game.creatorId ?? '') !== payload.requesterId) {
-      throw new Error('Only the game host can delete this match.');
-    }
+  await apiRequest(`/games/${payload.gameId}`, {
+    method: 'DELETE',
+    auth: true,
   });
-
-  const relatedRequests = await getDocs(gameQuery);
-  const batch = writeBatch(firestore);
-  batch.delete(gameRef);
-  relatedRequests.docs.forEach((snapshot) => {
-    batch.delete(snapshot.ref);
-  });
-  await batch.commit();
 };
 
 export const cancelJoinRequest = async (payload: { requestId: string; requesterId: string }) => {
-  const requestRef = doc(firestore, COLLECTIONS.joinRequests, payload.requestId);
-  await runTransaction(firestore, async (transaction) => {
-    const requestSnap = await transaction.get(requestRef);
-    if (!requestSnap.exists()) throw new Error('Join request not found.');
-    const request = requestSnap.data();
-    if (String(request.requesterId ?? '') !== payload.requesterId) throw new Error('Forbidden.');
-    if (String(request.status ?? '') !== 'pending') {
-      throw new Error('Only pending requests can be cancelled.');
-    }
-    transaction.update(requestRef, {
-      status: 'cancelled',
-      updatedAt: serverTimestamp(),
-    });
+  await apiRequest(`/games/join-requests/${payload.requestId}/cancel`, {
+    method: 'PATCH',
+    auth: true,
+  });
+};
+
+export const dismissJoinRequest = async (requestId: string) => {
+  await apiRequest(`/games/join-requests/${requestId}`, {
+    method: 'DELETE',
+    auth: true,
   });
 };
 
 export const leaveGame = async (payload: { gameId: string; userId: string }) => {
-  const gameRef = doc(firestore, COLLECTIONS.games, payload.gameId);
-  const requestRef = doc(
-    firestore,
-    COLLECTIONS.joinRequests,
-    buildJoinRequestId(payload.gameId, payload.userId)
-  );
-
-  await runTransaction(firestore, async (transaction) => {
-    const gameSnap = await transaction.get(gameRef);
-    if (!gameSnap.exists()) throw new Error('Game not found.');
-
-    const game = gameSnap.data();
-    if (String(game.creatorId ?? '') === payload.userId) {
-      throw new Error('Hosts cannot leave their own game.');
-    }
-
-    const participants = Array.isArray(game.participants)
-      ? (game.participants as GameParticipant[])
-      : [];
-    const nextParticipants = participants.filter((participant) => participant.userId !== payload.userId);
-    if (nextParticipants.length === participants.length) {
-      throw new Error('You are not a participant in this game.');
-    }
-
-    const nextParticipantIds = nextParticipants.map((participant) => participant.userId);
-    const nextFilledPositions = countFilledPositions(nextParticipants);
-    const nextPlayerCount = nextParticipants.length;
-    const maxPlayers = Number(game.maxPlayers ?? 0);
-    const nextStatus = game.status === 'closed' ? 'closed' : nextPlayerCount >= maxPlayers ? 'full' : 'open';
-
-    transaction.update(gameRef, {
-      participants: nextParticipants,
-      participantIds: nextParticipantIds,
-      filledPositions: nextFilledPositions,
-      playerCount: nextPlayerCount,
-      status: nextStatus,
-      updatedAt: serverTimestamp(),
-    });
-
-    const requestSnap = await transaction.get(requestRef);
-    if (requestSnap.exists() && String(requestSnap.data().status ?? '') === 'approved') {
-      transaction.update(requestRef, {
-        status: 'cancelled',
-        updatedAt: serverTimestamp(),
-      });
-    }
+  await apiRequest(`/games/${payload.gameId}/leave`, {
+    method: 'PATCH',
+    auth: true,
   });
 };
 
@@ -563,76 +271,25 @@ export const removeParticipantFromGame = async (payload: {
     throw new Error('Use leave action to remove yourself.');
   }
 
-  const gameRef = doc(firestore, COLLECTIONS.games, payload.gameId);
-  const participantRequestRef = doc(
-    firestore,
-    COLLECTIONS.joinRequests,
-    buildJoinRequestId(payload.gameId, payload.participantId)
-  );
-
-  await runTransaction(firestore, async (transaction) => {
-    const gameSnap = await transaction.get(gameRef);
-    if (!gameSnap.exists()) throw new Error('Game not found.');
-
-    const game = gameSnap.data();
-    if (String(game.creatorId ?? '') !== payload.reviewerId) {
-      throw new Error('Only host can remove participants.');
-    }
-    if (String(game.creatorId ?? '') === payload.participantId) {
-      throw new Error('Host cannot be removed from own game.');
-    }
-
-    const participants = Array.isArray(game.participants)
-      ? (game.participants as GameParticipant[])
-      : [];
-    const nextParticipants = participants.filter((participant) => participant.userId !== payload.participantId);
-    if (nextParticipants.length === participants.length) {
-      throw new Error('Participant not found in this game.');
-    }
-
-    const nextParticipantIds = nextParticipants.map((participant) => participant.userId);
-    const nextFilledPositions = countFilledPositions(nextParticipants);
-    const nextPlayerCount = nextParticipants.length;
-    const maxPlayers = Number(game.maxPlayers ?? 0);
-    const nextStatus = game.status === 'closed' ? 'closed' : nextPlayerCount >= maxPlayers ? 'full' : 'open';
-
-    transaction.update(gameRef, {
-      participants: nextParticipants,
-      participantIds: nextParticipantIds,
-      filledPositions: nextFilledPositions,
-      playerCount: nextPlayerCount,
-      status: nextStatus,
-      updatedAt: serverTimestamp(),
-    });
-
-    const participantRequestSnap = await transaction.get(participantRequestRef);
-    if (participantRequestSnap.exists() && String(participantRequestSnap.data().status ?? '') === 'approved') {
-      transaction.update(participantRequestRef, {
-        status: 'cancelled',
-        updatedAt: serverTimestamp(),
-      });
-    }
+  await apiRequest(`/games/${payload.gameId}/remove/${payload.participantId}`, {
+    method: 'PATCH',
+    auth: true,
   });
 };
 
 export const subscribeGameChat = (gameId: string, onData: (messages: GameChatMessage[]) => void) => {
-  const messagesQuery = query(
-    collection(firestore, COLLECTIONS.games, gameId, 'messages'),
-    orderBy('createdAt', 'asc')
-  );
-  return onSnapshot(
-    messagesQuery,
-    (snapshot) => {
-      const mapped = snapshot.docs.map((item) =>
-        mapGameChatMessage(item.id, item.data() as Record<string, unknown>)
+  return poll(async () => {
+    try {
+      const response = await apiRequest<{ success: true; data: GameChatMessage[] }>(
+        `/games/${gameId}/messages`,
+        { auth: true }
       );
-      onData(mapped);
-    },
-    (error) => {
+      onData(response.data ?? []);
+    } catch (error) {
       console.error('subscribeGameChat failed:', error);
       onData([]);
     }
-  );
+  }, 2500);
 };
 
 export const sendGameChatMessage = async (payload: {
@@ -647,28 +304,29 @@ export const sendGameChatMessage = async (payload: {
     throw new Error('Message cannot be empty.');
   }
 
-  const gameRef = doc(firestore, COLLECTIONS.games, payload.gameId);
-  const messageRef = doc(collection(firestore, COLLECTIONS.games, payload.gameId, 'messages'));
-
-  await runTransaction(firestore, async (transaction) => {
-    const gameSnap = await transaction.get(gameRef);
-    if (!gameSnap.exists()) throw new Error('Game not found.');
-    const game = gameSnap.data();
-    const isHost = String(game.creatorId ?? '') === payload.senderId;
-    const participantIds = Array.isArray(game.participantIds) ? (game.participantIds as string[]) : [];
-    const isParticipant = participantIds.includes(payload.senderId);
-    if (!isHost && !isParticipant) {
-      throw new Error('Only host and accepted players can chat in this match.');
-    }
-
-    transaction.set(messageRef, {
-      gameId: payload.gameId,
-      senderId: payload.senderId,
-      senderName: payload.senderName,
-      senderPhotoURL: payload.senderPhotoURL ?? null,
-      text: cleanText,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+  await apiRequest(`/games/${payload.gameId}/messages`, {
+    method: 'POST',
+    auth: true,
+    body: { text: cleanText },
   });
 };
+
+const toFormatDb = (value: GameFormat): string => {
+  const map: Record<GameFormat, string> = {
+    '5v5': 'five_v_five',
+    '6v6': 'six_v_six',
+    '7v7': 'seven_v_seven',
+    '8v8': 'eight_v_eight',
+    '11v11': 'eleven_v_eleven',
+  };
+  return map[value];
+};
+
+const toFormationDb = (value: FormationCode): string =>
+  value
+    .replaceAll('5v5', 'five_v_five')
+    .replaceAll('6v6', 'six_v_six')
+    .replaceAll('7v7', 'seven_v_seven')
+    .replaceAll('8v8', 'eight_v_eight')
+    .replaceAll('11v11', 'eleven_v_eleven')
+    .replaceAll('-', '_');

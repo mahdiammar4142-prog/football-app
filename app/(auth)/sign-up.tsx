@@ -2,6 +2,7 @@ import { router } from 'expo-router';
 import React, { useMemo, useState } from 'react';
 import { Alert, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 
+
 import { POSITION_OPTIONS } from '@/src/constants/football';
 import { signUpWithEmail } from '@/src/services/auth';
 import { PositionCode } from '@/src/types/models';
@@ -18,6 +19,7 @@ export default function SignUpScreen() {
 
   const selectedPositions = useMemo(() => positions, [positions]);
 
+  
   const onTogglePosition = (position: string) => {
     setPositions((current) =>
       current.includes(position) ? current.filter((item) => item !== position) : [...current, position]
@@ -53,6 +55,9 @@ export default function SignUpScreen() {
 
   return (
     <ScrollView contentContainerStyle={styles.container}>
+      <Pressable onPress={() => router.back()} style={{ marginBottom: 8 }}>
+    <Text style={{ color: '#2563EB', fontWeight: '600' }}>Back</Text>
+    </Pressable>
       <Text style={styles.title}>Create Account</Text>
       <TextInput placeholder="Name" value={displayName} onChangeText={setDisplayName} style={styles.input} />
       <TextInput placeholder="City" value={city} onChangeText={setCity} style={styles.input} />

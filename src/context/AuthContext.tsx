@@ -1,13 +1,18 @@
-import AsyncStorage from '@react-native-async-storage/async-storage';
-import { onAuthStateChanged, User } from 'firebase/auth';
 import React, { createContext, useContext, useEffect, useMemo, useState } from 'react';
 
-import { firebaseAuth } from '@/src/services/firebase';
-import { ensureProfile, getProfile } from '@/src/services/profiles';
+import { apiRequest, clearTokens, getAccessToken } from '@/src/services/api';
+import { refreshAuthSession } from '@/src/services/auth';
 import { UserProfile } from '@/src/types/models';
 
+type SessionUser = {
+  uid: string;
+  email?: string | null;
+  displayName?: string | null;
+  photoURL?: string | null;
+};
+
 interface AuthContextValue {
-  user: User | null;
+  user: SessionUser | null;
   profile: UserProfile | null;
   loading: boolean;
   refreshProfile: () => Promise<void>;
@@ -20,51 +25,81 @@ const AuthContext = createContext<AuthContextValue>({
   refreshProfile: async () => {},
 });
 
-const SESSION_KEY = 'football-app-session';
+type MeResponse = {
+  success: true;
+  data: {
+    id: string;
+    email: string;
+    displayName: string;
+    city: string;
+    photoURL?: string | null;
+  };
+};
+
+const loadMe = async (): Promise<MeResponse['data'] | null> => {
+  let accessToken = await getAccessToken();
+
+  if (!accessToken) {
+    accessToken = await refreshAuthSession();
+  }
+
+  if (!accessToken) return null;
+
+  try {
+    const me = await apiRequest<MeResponse>('/auth/me', { auth: true });
+    return me.data;
+  } catch {
+    const nextToken = await refreshAuthSession();
+    if (!nextToken) return null;
+    const me = await apiRequest<MeResponse>('/auth/me', { auth: true });
+    return me.data;
+  }
+};
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
-  const [user, setUser] = useState<User | null>(null);
+  const [user, setUser] = useState<SessionUser | null>(null);
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [loading, setLoading] = useState(true);
 
   const refreshProfile = async () => {
-    if (!firebaseAuth.currentUser) {
+    const me = await loadMe();
+    if (!me) {
+      setUser(null);
       setProfile(null);
       return;
     }
-    const current = firebaseAuth.currentUser;
-    const nextProfile =
-      (await getProfile(current.uid)) ??
-      (await ensureProfile({
-        uid: current.uid,
-        email: current.email ?? '',
-        displayName: current.displayName ?? 'Player',
-        photoURL: current.photoURL ?? undefined,
-      }));
-    setProfile(nextProfile);
+
+    setUser({
+      uid: me.id,
+      email: me.email,
+      displayName: me.displayName,
+      photoURL: me.photoURL ?? null,
+    });
+
+    setProfile({
+      id: me.id,
+      email: me.email,
+      displayName: me.displayName,
+      city: me.city,
+      photoURL: me.photoURL ?? undefined,
+      preferredPositions: [],
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
   };
 
   useEffect(() => {
-    const unsubscribe = onAuthStateChanged(firebaseAuth, async (nextUser) => {
-      setUser(nextUser);
-      if (nextUser) {
-        await AsyncStorage.setItem(SESSION_KEY, nextUser.uid);
-        const nextProfile =
-          (await getProfile(nextUser.uid)) ??
-          (await ensureProfile({
-            uid: nextUser.uid,
-            email: nextUser.email ?? '',
-            displayName: nextUser.displayName ?? 'Player',
-            photoURL: nextUser.photoURL ?? undefined,
-          }));
-        setProfile(nextProfile);
-      } else {
-        await AsyncStorage.removeItem(SESSION_KEY);
+    (async () => {
+      try {
+        await refreshProfile();
+      } catch {
+        await clearTokens();
+        setUser(null);
         setProfile(null);
+      } finally {
+        setLoading(false);
       }
-      setLoading(false);
-    });
-    return unsubscribe;
+    })();
   }, []);
 
   const value = useMemo(
